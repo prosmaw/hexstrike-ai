@@ -5630,8 +5630,20 @@ class EnhancedProcessManager:
                 process_info = self.process_registry[pid]
                 process = process_info["process"]
 
+                # Signal the whole process group (these processes are started with
+                # their own session, so the pid is the group leader). This reaps piped
+                # / chained children too, not just the leader. Fall back to the single
+                # process if the group is gone / unsupported.
+                def _signal(sig) -> bool:
+                    try:
+                        os.killpg(os.getpgid(pid), sig)
+                        return True
+                    except (ProcessLookupError, PermissionError, OSError):
+                        return False
+
                 # Try graceful termination first
-                process.terminate()
+                if not _signal(signal.SIGTERM):
+                    process.terminate()
 
                 # Wait for graceful termination
                 try:
@@ -5641,7 +5653,8 @@ class EnhancedProcessManager:
                     return True
                 except subprocess.TimeoutExpired:
                     # Force kill if graceful termination fails
-                    process.kill()
+                    if not _signal(signal.SIGKILL):
+                        process.kill()
                     process_info["status"] = "force_killed"
                     logger.warning(f"⚠️ Process {pid} force killed after timeout")
                     return True
@@ -5902,10 +5915,27 @@ class ProcessManager:
                 try:
                     process_obj = process_info["process"]
                     if process_obj and process_obj.poll() is None:
-                        process_obj.terminate()
-                        time.sleep(1)  # Give it a chance to terminate gracefully
-                        if process_obj.poll() is None:
-                            process_obj.kill()  # Force kill if still running
+                        # Terminate the whole process GROUP, not just the registered
+                        # pid. Commands run under `shell=True` with start_new_session,
+                        # so the registered pid is the group-leader shell; a piped or
+                        # chained command's real tool is a child in the same group.
+                        # Signalling the group kills those children too (the fix for
+                        # orphaned scanners after a stop). Fall back to the single
+                        # process if the group is already gone / unsupported.
+                        try:
+                            pgid = os.getpgid(pid)
+                            os.killpg(pgid, signal.SIGTERM)
+                            time.sleep(1)  # grace before the hard kill
+                            if process_obj.poll() is None:
+                                os.killpg(pgid, signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError, OSError):
+                            try:
+                                process_obj.terminate()
+                                time.sleep(1)
+                                if process_obj.poll() is None:
+                                    process_obj.kill()
+                            except Exception:
+                                pass
 
                         active_processes[pid]["status"] = "terminated"
                         logger.warning(f"🛑 TERMINATED: Process {pid} - {process_info['command'][:50]}...")
@@ -7152,7 +7182,14 @@ class EnhancedCommandExecutor:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                bufsize=1
+                bufsize=1,
+                # Run each command in its own session/process group so the registered
+                # pid (the shell) is the group leader. A command may pipe or chain
+                # (`a | b`, `a && b`), which forks the real tool as a child of the
+                # shell; without a dedicated group, terminating the registered pid
+                # kills only the shell and orphans the tool. With this, the terminate
+                # path can signal the whole group. No-op on platforms without it.
+                start_new_session=(os.name != "nt"),
             )
 
             pid = self.process.pid
