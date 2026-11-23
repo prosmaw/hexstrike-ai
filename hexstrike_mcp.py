@@ -190,6 +190,13 @@ class HexStrikeClient:
         else:
             self.session.headers.update({"X-HexStrike-Token": api_token})
 
+        # Tag every request with the owning run id when the launcher provides one, so
+        # the server can attribute each spawned process to its run and the caller can
+        # terminate exactly that run's scans (X-HexStrike-Run-Id).
+        run_id = os.environ.get("HEXSTRIKE_RUN_ID", "").strip()
+        if run_id:
+            self.session.headers.update({"X-HexStrike-Run-Id": run_id})
+
         if lazy:
             logger.info("🔗 Lazy mode: skipping blocking health check (will connect on first tool call)")
             return

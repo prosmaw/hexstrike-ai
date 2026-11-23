@@ -45,7 +45,7 @@ import shutil
 import venv
 import zipfile
 from pathlib import Path
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, has_request_context
 import psutil
 import signal
 import requests
@@ -5869,6 +5869,25 @@ ctf_coordinator = CTFTeamCoordinator()
 active_processes = {}  # pid -> process info
 process_lock = threading.Lock()
 
+# Optional global cap on how many tool commands execute concurrently. 0/unset =
+# unlimited (unchanged behaviour). When set, extra command executions queue on this
+# semaphore instead of all running at once — a server-side backstop against a caller
+# fanning out into a self-inflicted flood of the target.
+_MAX_CONCURRENT = int(os.environ.get("HEXSTRIKE_MAX_CONCURRENT", "0") or 0)
+_EXEC_SEM = threading.Semaphore(_MAX_CONCURRENT) if _MAX_CONCURRENT > 0 else None
+
+
+def _current_run_id() -> str:
+    """The X-HexStrike-Run-Id of the request driving this execution, if any. Lets a
+    process be tagged with its owning run so the kill switch can terminate exactly that
+    run's scans (`/api/processes/terminate-by-run/<id>`) rather than everything active."""
+    try:
+        if has_request_context():
+            return request.headers.get("X-HexStrike-Run-Id", "") or ""
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
 class ProcessManager:
     """Enhanced process manager for command termination and monitoring"""
 
@@ -5884,7 +5903,9 @@ class ProcessManager:
                 "status": "running",
                 "progress": 0.0,
                 "last_output": "",
-                "bytes_processed": 0
+                "bytes_processed": 0,
+                # Owning run (from X-HexStrike-Run-Id), for scoped termination.
+                "run_id": _current_run_id(),
             }
             logger.info(f"🆔 REGISTERED: Process {pid} - {command[:50]}...")
 
@@ -7169,6 +7190,15 @@ class EnhancedCommandExecutor:
                     break
 
     def execute(self) -> Dict[str, Any]:
+        """Execute the command, honouring the optional global concurrency cap
+        (HEXSTRIKE_MAX_CONCURRENT). When the cap is set, executions beyond it queue
+        here rather than all running at once."""
+        if _EXEC_SEM is None:
+            return self._execute_inner()
+        with _EXEC_SEM:
+            return self._execute_inner()
+
+    def _execute_inner(self) -> Dict[str, Any]:
         """Execute the command with enhanced monitoring and output"""
         self.start_time = time.time()
 
@@ -7240,14 +7270,27 @@ class EnhancedCommandExecutor:
                 self.timed_out = True
                 logger.warning(f"⏰ TIMEOUT: Command timed out after {self.timeout}s | Terminating PID {self.process.pid}")
 
-                # Try to terminate gracefully first
-                self.process.terminate()
+                # Terminate the whole process GROUP (the command runs under a shell with
+                # start_new_session, so a piped/chained scanner is a child in the group).
+                # Signalling only the shell would orphan the real tool on timeout — the
+                # same flood failure mode the kill switch guards against. Fall back to the
+                # single process if the group is gone / unsupported.
+                _pid = self.process.pid
                 try:
-                    self.process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    # Force kill if it doesn't terminate
-                    logger.error(f"🔪 FORCE KILL: Process {self.process.pid} not responding to termination")
-                    self.process.kill()
+                    _pgid = os.getpgid(_pid)
+                    os.killpg(_pgid, signal.SIGTERM)
+                    try:
+                        self.process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        logger.error(f"🔪 FORCE KILL: Process group {_pgid} not responding to termination")
+                        os.killpg(_pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    self.process.terminate()
+                    try:
+                        self.process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        logger.error(f"🔪 FORCE KILL: Process {_pid} not responding to termination")
+                        self.process.kill()
 
                 self.return_code = -1
                 telemetry.record_execution(False, execution_time)
@@ -9848,6 +9891,25 @@ def terminate_process(pid):
     except Exception as e:
         logger.error(f"💥 Error terminating process {pid}: {str(e)}")
         return jsonify({"error": f"Server error: {str(e)}"}), 500
+
+@app.route("/api/processes/terminate-by-run/<run_id>", methods=["POST"])
+def terminate_by_run(run_id):
+    """Terminate every active process tagged with this run id (X-HexStrike-Run-Id).
+    Lets a caller stop exactly one run's scans — including piped/chained children, via
+    the process-group terminate — instead of every active process."""
+    try:
+        with process_lock:
+            pids = [pid for pid, info in active_processes.items() if info.get("run_id") == run_id]
+        terminated = 0
+        for pid in pids:
+            if ProcessManager.terminate_process(pid):
+                terminated += 1
+        logger.info(f"🛑 terminate-by-run {run_id}: terminated {terminated}/{len(pids)} process(es)")
+        return jsonify({"success": True, "run_id": run_id, "terminated": terminated, "matched": len(pids)})
+    except Exception as e:
+        logger.error(f"💥 Error terminating run {run_id}: {str(e)}")
+        return jsonify({"error": f"Server error: {str(e)}"}), 500
+
 
 @app.route("/api/processes/pause/<int:pid>", methods=["POST"])
 def pause_process(pid):
