@@ -13885,56 +13885,113 @@ def uro():
 # ENHANCED HTTP TESTING FRAMEWORK (BURP SUITE ALTERNATIVE)
 # ============================================================================
 
+class _HTTPRunState:
+    """Per-run state for HTTPTestingFramework: match/replace rules, scope,
+    request history and findings. Keeping these per run (rather than server-wide)
+    stops one run's rules, scope or history from bleeding into another."""
+    __slots__ = ("match_replace_rules", "scope", "proxy_history", "vulnerabilities", "req_id")
+
+    def __init__(self):
+        self.match_replace_rules = []  # [{'where':'query|headers|body|url','pattern':'regex','replacement':'str'}]
+        self.scope = None  # {'host': 'example.com', 'include_subdomains': True}
+        self.proxy_history = []
+        self.vulnerabilities = []
+        self.req_id = 0
+
+
 class HTTPTestingFramework:
     """Advanced HTTP testing framework as Burp Suite alternative"""
 
+    _MAX_HISTORY = 1000  # per-run cap so a long run can't grow history without bound
+
     def __init__(self):
-        self.session = requests.Session()
-        self.session.headers.update({
+        # No shared requests.Session: a server-wide session wrote each caller's
+        # headers and cookies into itself and leaked them into every later
+        # request. Each call now carries only the headers/cookies it was given,
+        # on top of this default User-Agent.
+        self.default_headers = {
             'User-Agent': 'HexStrike-HTTP-Framework/1.0 (Advanced Security Testing)'
-        })
-        self.proxy_history = []
-        self.vulnerabilities = []
-        self.match_replace_rules = []  # [{'where':'query|headers|body|url','pattern':'regex','replacement':'str'}]
-        self.scope = None  # {'host': 'example.com', 'include_subdomains': True}
-        self._req_id = 0
+        }
+        self.proxies = None  # optional local intercepting proxy, shared across runs
+        # Per-run state keyed by X-HexStrike-Run-Id. "" is the bucket for callers
+        # that send no run id (single-bucket, same as the old server-wide state).
+        self._runs = OrderedDict()
+        self._runs_lock = threading.Lock()
+        self._max_runs = 256
+
+    def _state(self, run_id: str = None) -> _HTTPRunState:
+        """Return (creating if needed) the per-run state for this run id.
+        Defaults to the run id on the current request (X-HexStrike-Run-Id)."""
+        if run_id is None:
+            run_id = _current_run_id()
+        with self._runs_lock:
+            st = self._runs.get(run_id)
+            if st is None:
+                st = _HTTPRunState()
+                self._runs[run_id] = st
+                # Bound retained runs so a long-lived server doesn't leak state.
+                while len(self._runs) > self._max_runs:
+                    self._runs.popitem(last=False)
+            else:
+                self._runs.move_to_end(run_id)
+            return st
 
     def setup_proxy(self, proxy_port: int = 8080):
         """Setup HTTP proxy for request interception"""
-        self.session.proxies = {
+        self.proxies = {
             'http': f'http://127.0.0.1:{proxy_port}',
             'https': f'http://127.0.0.1:{proxy_port}'
         }
 
     def intercept_request(self, url: str, method: str = 'GET', data: dict = None,
-                         headers: dict = None, cookies: dict = None) -> dict:
-        """Intercept and analyze HTTP requests"""
+                         headers: dict = None, cookies: dict = None, run_id: str = None) -> dict:
+        """Intercept and analyze HTTP requests.
+
+        Each request is sent on its own, carrying only the default User-Agent plus
+        the headers and cookies passed to this call — no shared session, so nothing
+        from a previous request is inherited."""
         try:
+            st = self._state(run_id)
+            method = (method or 'GET').upper()
+
+            # Base headers for this one request: process default (User-Agent) plus
+            # the caller's headers. Nothing is carried over from earlier requests.
+            req_headers = dict(self.default_headers)
             if headers:
-                self.session.headers.update(headers)
-            if cookies:
-                self.session.cookies.update(cookies)
+                req_headers.update(headers)
 
             # Apply match/replace rules prior to sending
-            url, data, send_headers = self._apply_match_replace(url, data, dict(self.session.headers))
+            url, data, send_headers = self._apply_match_replace(url, data, req_headers, st)
+            # Caller-supplied headers always win over rule-rewritten ones.
             if headers:
                 send_headers.update(headers)
 
-            if method.upper() == 'GET':
-                response = self.session.get(url, params=data, headers=send_headers, timeout=30)
-            elif method.upper() == 'POST':
-                response = self.session.post(url, data=data, headers=send_headers, timeout=30)
-            elif method.upper() == 'PUT':
-                response = self.session.put(url, data=data, headers=send_headers, timeout=30)
-            elif method.upper() == 'DELETE':
-                response = self.session.delete(url, headers=send_headers, timeout=30)
+            # Send the body as JSON when the caller's Content-Type says so;
+            # otherwise fall back to form/raw encoding.
+            content_type = next(
+                (str(v) for k, v in send_headers.items() if k.lower() == 'content-type'), ''
+            ).lower()
+            send_as_json = (
+                'application/json' in content_type and data is not None and not isinstance(data, str)
+            )
+
+            req_kwargs = {
+                'headers': send_headers,
+                'cookies': cookies or None,
+                'proxies': self.proxies,
+                'timeout': 30,
+            }
+            if method == 'GET':
+                response = requests.get(url, params=data, **req_kwargs)
+            elif send_as_json:
+                response = requests.request(method, url, json=data, **req_kwargs)
             else:
-                response = self.session.request(method, url, data=data, headers=send_headers, timeout=30)
+                response = requests.request(method, url, data=data, **req_kwargs)
 
             # Store request/response in history
-            self._req_id += 1
+            st.req_id += 1
             request_data = {
-                'id': self._req_id,
+                'id': st.req_id,
                 'url': url,
                 'method': method,
                 'headers': dict(response.request.headers),
@@ -13950,19 +14007,22 @@ class HTTPTestingFramework:
                 'time': response.elapsed.total_seconds()
             }
 
-            self.proxy_history.append({
+            st.proxy_history.append({
                 'request': request_data,
                 'response': response_data
             })
+            # Cap retained history per run.
+            if len(st.proxy_history) > self._MAX_HISTORY:
+                del st.proxy_history[:-self._MAX_HISTORY]
 
             # Analyze for vulnerabilities
-            self._analyze_response_for_vulns(url, response)
+            self._analyze_response_for_vulns(url, response, st)
 
             return {
                 'success': True,
                 'request': request_data,
                 'response': response_data,
-                'vulnerabilities': self._get_recent_vulns()
+                'vulnerabilities': self._get_recent_vulns(st)
             }
 
         except Exception as e:
@@ -13970,37 +14030,37 @@ class HTTPTestingFramework:
             return {'success': False, 'error': str(e)}
 
     # ----------------- Match & Replace and Scope -----------------
-    def set_match_replace_rules(self, rules: list):
+    def set_match_replace_rules(self, rules: list, run_id: str = None):
         """Set match/replace rules. Each rule: {'where','pattern','replacement'}"""
-        self.match_replace_rules = rules or []
+        self._state(run_id).match_replace_rules = rules or []
 
-    def set_scope(self, host: str, include_subdomains: bool = True):
-        self.scope = {'host': host, 'include_subdomains': include_subdomains}
+    def set_scope(self, host: str, include_subdomains: bool = True, run_id: str = None):
+        self._state(run_id).scope = {'host': host, 'include_subdomains': include_subdomains}
 
-    def _in_scope(self, url: str) -> bool:
-        if not self.scope:
+    def _in_scope(self, url: str, st: _HTTPRunState) -> bool:
+        if not st.scope:
             return True
         try:
             from urllib.parse import urlparse
             h = urlparse(url).hostname or ''
-            target = self.scope.get('host','')
+            target = st.scope.get('host','')
             if not h or not target:
                 return True
             if h == target:
                 return True
-            if self.scope.get('include_subdomains') and h.endswith('.'+target):
+            if st.scope.get('include_subdomains') and h.endswith('.'+target):
                 return True
         except Exception:
             return True
         return False
 
-    def _apply_match_replace(self, url: str, data, headers: dict):
+    def _apply_match_replace(self, url: str, data, headers: dict, st: _HTTPRunState):
         import re
         from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
         original_url = url
         out_headers = dict(headers)
         out_data = data
-        for rule in self.match_replace_rules:
+        for rule in st.match_replace_rules:
             where = (rule.get('where') or 'url').lower()
             pattern = rule.get('pattern') or ''
             repl = rule.get('replacement') or ''
@@ -14026,25 +14086,25 @@ class HTTPTestingFramework:
             except Exception:
                 continue
         # Ensure scope restriction
-        if not self._in_scope(url):
+        if not self._in_scope(url, st):
             logger.warning(f"{ModernVisualEngine.format_tool_status('HTTP-Framework', 'SKIPPED', f'Out of scope: {url}')}" )
             return original_url, data, headers
         return url, out_data, out_headers
 
     # ----------------- Repeater (custom send) -----------------
-    def send_custom_request(self, request_spec: dict) -> dict:
+    def send_custom_request(self, request_spec: dict, run_id: str = None) -> dict:
         """Send a custom request with explicit fields, applying rules."""
         url = request_spec.get('url','')
         method = request_spec.get('method','GET')
         headers = request_spec.get('headers') or {}
         cookies = request_spec.get('cookies') or {}
         data = request_spec.get('data')
-        return self.intercept_request(url, method, data, headers, cookies)
+        return self.intercept_request(url, method, data, headers, cookies, run_id=run_id)
 
     # ----------------- Intruder (Sniper mode) -----------------
     def intruder_sniper(self, url: str, method: str = 'GET', location: str = 'query',
                         params: list = None, payloads: list = None, base_data: dict = None,
-                        max_requests: int = 100) -> dict:
+                        max_requests: int = 100, run_id: str = None) -> dict:
         """Simple fuzzing: iterate payloads over each parameter individually (Sniper)."""
         from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
         params = params or []
@@ -14076,7 +14136,7 @@ class HTTPTestingFramework:
 
         interesting = []
         total = 0
-        baseline = self.intercept_request(url, method, base_data)
+        baseline = self.intercept_request(url, method, base_data, run_id=run_id)
         base_status = baseline.get('response',{}).get('status_code') if baseline.get('success') else None
         base_len = baseline.get('response',{}).get('size') if baseline.get('success') else None
         for p in params:
@@ -14086,6 +14146,7 @@ class HTTPTestingFramework:
                 m_url = url
                 m_data = dict(base_data)
                 m_headers = {}
+                m_cookies = {}
                 if location == 'query':
                     pr = urlparse(url)
                     q = dict(parse_qsl(pr.query, keep_blank_values=True))
@@ -14096,8 +14157,8 @@ class HTTPTestingFramework:
                 elif location == 'headers':
                     m_headers[p] = pay
                 elif location == 'cookie':
-                    self.session.cookies.set(p, pay)
-                resp = self.intercept_request(m_url, method, m_data, m_headers)
+                    m_cookies[p] = pay
+                resp = self.intercept_request(m_url, method, m_data, m_headers, m_cookies, run_id=run_id)
                 total += 1
                 if not resp.get('success'):
                     continue
@@ -14120,7 +14181,7 @@ class HTTPTestingFramework:
             'interesting': interesting[:50]
         }
 
-    def _analyze_response_for_vulns(self, url: str, response):
+    def _analyze_response_for_vulns(self, url: str, response, st: _HTTPRunState):
         """Analyze HTTP response for common vulnerabilities"""
         vulns = []
 
@@ -14180,15 +14241,16 @@ class HTTPTestingFramework:
                     'url': url
                 })
 
-        self.vulnerabilities.extend(vulns)
+        st.vulnerabilities.extend(vulns)
 
-    def _get_recent_vulns(self, limit: int = 10):
+    def _get_recent_vulns(self, st: _HTTPRunState, limit: int = 10):
         """Get recent vulnerabilities found"""
-        return self.vulnerabilities[-limit:] if self.vulnerabilities else []
+        return st.vulnerabilities[-limit:] if st.vulnerabilities else []
 
-    def spider_website(self, base_url: str, max_depth: int = 3, max_pages: int = 100) -> dict:
+    def spider_website(self, base_url: str, max_depth: int = 3, max_pages: int = 100, run_id: str = None) -> dict:
         """Spider website to discover endpoints and forms"""
         try:
+            st = self._state(run_id)
             discovered_urls = set()
             forms = []
             to_visit = [(base_url, 0)]
@@ -14203,7 +14265,8 @@ class HTTPTestingFramework:
                 visited.add(current_url)
 
                 try:
-                    response = self.session.get(current_url, timeout=10)
+                    response = requests.get(current_url, headers=self.default_headers,
+                                            proxies=self.proxies, timeout=10)
                     if response.status_code == 200:
                         discovered_urls.add(current_url)
 
@@ -14246,7 +14309,7 @@ class HTTPTestingFramework:
                 'discovered_urls': list(discovered_urls),
                 'forms': forms,
                 'total_pages': len(discovered_urls),
-                'vulnerabilities': self._get_recent_vulns()
+                'vulnerabilities': self._get_recent_vulns(st)
             }
 
         except Exception as e:
@@ -14722,11 +14785,12 @@ def http_framework_endpoint():
             return jsonify(result)
 
         elif action == "proxy_history":
+            st = http_framework._state()
             return jsonify({
                 "success": True,
-                "history": http_framework.proxy_history[-100:],  # Last 100 requests
-                "total_requests": len(http_framework.proxy_history),
-                "vulnerabilities": http_framework.vulnerabilities,
+                "history": st.proxy_history[-100:],  # Last 100 requests
+                "total_requests": len(st.proxy_history),
+                "vulnerabilities": st.vulnerabilities,
             })
 
         elif action == "set_rules":
@@ -14740,7 +14804,7 @@ def http_framework_endpoint():
             if not scope_host:
                 return jsonify({"error": "host parameter required"}), 400
             http_framework.set_scope(scope_host, include_sub)
-            return jsonify({"success": True, "scope": http_framework.scope})
+            return jsonify({"success": True, "scope": http_framework._state().scope})
 
         elif action == "repeater":
             request_spec = params.get("request") or {}
@@ -14986,6 +15050,9 @@ def burpsuite_alternative():
             'success': True
         }
 
+        # Per-run HTTP framework state (findings for this scan's run).
+        http_state = http_framework._state()
+
         # Phase 1: Browser-based reconnaissance
         if scan_type in ['comprehensive', 'spider']:
             logger.info(f"{ModernVisualEngine.format_tool_status('BrowserAgent', 'RUNNING', 'Reconnaissance Phase')}")
@@ -15018,14 +15085,14 @@ def burpsuite_alternative():
 
             results['vulnerability_analysis'] = {
                 'tested_urls': len(vuln_results),
-                'total_vulnerabilities': len(http_framework.vulnerabilities),
-                'recent_vulnerabilities': http_framework._get_recent_vulns(20)
+                'total_vulnerabilities': len(http_state.vulnerabilities),
+                'recent_vulnerabilities': http_framework._get_recent_vulns(http_state, 20)
             }
 
         # Generate summary
-        total_vulns = len(http_framework.vulnerabilities)
+        total_vulns = len(http_state.vulnerabilities)
         vuln_summary = {}
-        for vuln in http_framework.vulnerabilities:
+        for vuln in http_state.vulnerabilities:
             severity = vuln.get('severity', 'unknown')
             vuln_summary[severity] = vuln_summary.get(severity, 0) + 1
 
